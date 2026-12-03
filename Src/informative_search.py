@@ -64,12 +64,31 @@ def main(
         head_num = 40
 
     tokenizer = AutoTokenizer.from_pretrained(base_model, padding_side="left")
-    model = CustomModelForCausalLM.from_pretrained(
-        base_model,
-        torch_dtype=torch.float16,
-        device_map="auto",
-        attn_implementation="eager",
-    )
+    if load_4bit or load_8bit:
+        # Single-GPU quantized loading.  This is needed on 2xT4 where a full
+        # fp16 8B model is split across GPUs and the custom beam-search code
+        # cannot concatenate tensors that live on different devices.
+        bnb_config = BitsAndBytesConfig(
+            load_in_4bit=load_4bit,
+            load_in_8bit=load_8bit,
+            bnb_4bit_compute_dtype=torch.float16,
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_quant_type="nf4",
+            llm_int8_threshold=6.0,
+        )
+        model = CustomModelForCausalLM.from_pretrained(
+            base_model,
+            quantization_config=bnb_config,
+            device_map={"": 0},
+            attn_implementation="eager",
+        )
+    else:
+        model = CustomModelForCausalLM.from_pretrained(
+            base_model,
+            torch_dtype=torch.float16,
+            device_map="auto",
+            attn_implementation="eager",
+        )
     print(model.__class__)
     # The original repo hard-codes head counts per family.  Read them from the
     # checkpoint instead so that distill variants (e.g. an 8B Llama backbone)
@@ -168,6 +187,9 @@ def main(
         torch.cuda.empty_cache()
         for i in range(0, output_len):
             attn_scores[:, :, :, i, :] = attn_scores[:, beam_indices[:, i+1], :, i, :]
+        # With device_map="auto" the LM head and the first attention layer can
+        # live on different GPUs; keep the two score tensors together.
+        attn_scores = attn_scores.to(seq_scores.device)
         return seq_ids, seq_scores, attn_scores, best_cache
 
 

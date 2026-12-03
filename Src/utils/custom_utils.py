@@ -120,7 +120,7 @@ def PatchProcess(
 
                 worst_score = self._beam_hyps[batch_group_idx].worst_score
                 self._beam_hyps[batch_group_idx].add(
-                    torch.cat((input_ids[batch_beam_idx].clone(), next_token.unsqueeze(0)), dim=-1),
+                    torch.cat((input_ids[batch_beam_idx].clone(), next_token.unsqueeze(0).to(input_ids.device)), dim=-1),
                     # torch.cat((input_ids[batch_beam_idx].clone(), torch.tensor([627], device=next_token.device)), dim=-1),
                     next_score.item(),
                     beam_indices=beam_index,
@@ -574,7 +574,7 @@ class CustomModelForCausalLM(LlamaForCausalLM, GenerationMixin):
             beam_idx = beam_outputs["next_beam_indices"]
             beam_length = beam_outputs["next_beam_length"]
 
-            input_ids = torch.cat([input_ids[beam_idx, :], beam_next_tokens.unsqueeze(-1)], dim=-1)
+            input_ids = torch.cat([input_ids[beam_idx, :], beam_next_tokens.unsqueeze(-1).to(input_ids.device)], dim=-1)
 
             model_kwargs = self._update_model_kwargs_for_generation(
                 outputs,
