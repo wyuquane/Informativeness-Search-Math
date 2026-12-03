@@ -17,6 +17,7 @@ from datasets import load_dataset
 import torch.nn.functional as F
 from transformers import BitsAndBytesConfig
 from utils.custom_utils import CustomModelForCausalLM, prepare_input, CustomGenerationConfig
+from utils.math_eval import extract_answer, is_correct as math_is_correct
 from transformers.cache_utils import DynamicCache
 if torch.cuda.is_available():
     device = "cuda"
@@ -39,7 +40,12 @@ def main(
     premise_info_thres = 0.7,
     start_step = 3, #4
     conc_threshold = 0.3,
-    output_file = ""
+    output_file = "",
+    dataset: str = "mmlu_pro",
+    max_samples: int = 0,
+    sample_seed: int = 42,
+    max_generate_tokens: int = 1024,
+    max_hours: float = 0.0,
 ):
     output_file = output_file.replace(".log", ".json")
     print(run_log)
@@ -65,6 +71,11 @@ def main(
         attn_implementation="eager",
     )
     print(model.__class__)
+    # The original repo hard-codes head counts per family.  Read them from the
+    # checkpoint instead so that distill variants (e.g. an 8B Llama backbone)
+    # do not need a new branch.  This does not affect the search procedure.
+    layer_num = getattr(model.config, "num_hidden_layers", layer_num)
+    head_num = getattr(model.config, "num_attention_heads", head_num)
 
     if "llama" in base_model.lower():
         model.config.pad_token_id = tokenizer.pad_token_id = 0  
@@ -340,7 +351,7 @@ def main(
         original_input_length = input_ids.shape[-1]
         input_attn_mask = input_tensors['attention_mask']
         input_cache = DynamicCache()
-        while not all_finished and input_ids.shape[-1] < 2600 and input_ids.shape[-1]-original_input_length <= 1024:
+        while not all_finished and input_ids.shape[-1] < 2600 and input_ids.shape[-1]-original_input_length <= max_generate_tokens:
             print("#"*50+f"generating step {n_steps}"+ "#"*50)
             input_len = input_ids.shape[-1]
             if n_steps == 0:
@@ -545,9 +556,30 @@ def main(
 
     def ref_whole_process(output_file):
         '''
-            Test on MMLU-Pro
+            Test on MMLU-Pro or a free-response math benchmark
         '''
-        if not is_selfselect:
+        is_math = dataset.lower() in ("aime24", "aime_2024", "aime", "math500", "math_500", "math")
+        if is_math:
+            # One-shot math prompt in the same rationale style used by the
+            # paper for R1-Distill models (newline-delimited steps, final
+            # "So the answer is: ..." line).  The search method is unchanged.
+            prompt = '''You will receive a math problem. Your task is to solve it and report the final answer.
+
+#### Example
+Problem: Kylar went to the store to buy glasses for his new apartment. One glass costs $5, but every second glass costs only 60% of the price. Kylar wants to buy 16 glasses. How much does he need to pay for them?
+Thought:
+Because one glass costs $5, and every second glass costs only 60% of the price, so the discount price of every second glass is 60/100 * 5 = $3.
+Because every second glass is discounted at $3, and Kylar wants to buy 16 glasses, so Kylar is going to buy 16 / 2 = 8 discounted glasses and 16 - 8 = 8 regular-priced glasses.
+Because Kylar is going to buy 8 discounted glasses, and every discounted glass is $3, so Kylar is going to pay 8 * 3 = $24.
+Because Kylar is also going to buy 8 regular-priced glasses, and one glass costs $5, so Kylar will pay 8 * 5 = $40.
+Because Kylar will pay $24 for 8 discounted glasses, and $40 for 8 regular-priced glasses, so in total Kylar needs to pay 24 + 40 = $64 for the glasses he wants to buy.
+END.
+So the answer is: 64
+
+#### Here's what you need to do. Please first think step-by-step, presenting each of your step in a new line. Then end your thought with "END.". Finally respond with the final answer in a newline, strictly starting with "So the answer is: ".
+Problem: {question}
+Thought:'''
+        elif not is_selfselect:
             prompt = '''You will receive a query and ten options. Your task is to select an option to answer the query.
 
 #### Examples
@@ -605,24 +637,55 @@ Query: {question}
 Options: {option}
 Thought: '''
 
-        print("testing on mmlu-pro\n")
+        print(f"testing on {dataset}\n")
         terminator = "Ċ"
 
         ## data preparation
-        all_data = load_dataset("TIGER-Lab/MMLU-Pro")['test']
-        import random
-        data = [[] for _ in range(14)]
-        categories = ['math', 'health', 'physics', 'business', 'biology', 'chemistry', 'computer science', 'economics',
-                    'engineering', 'philosophy', 'other', 'history', 'psychology', 'law']
-        for i in range(len(all_data)):
-            if all_data[i]['category'] in categories:
-                cate_id = categories.index(all_data[i]['category'])
-                data[cate_id].append(all_data[i])
-        val_data = []
-        for i, each_data in enumerate(data):
-            random.seed(i)
-            val_data += random.sample(each_data, 20)
-        print("val num", len(val_data))
+        if is_math:
+            if dataset.lower() in ("aime24", "aime_2024", "aime"):
+                all_data = load_dataset("Maxwell-Jia/AIME_2024", split="train")
+                val_data = [
+                    {
+                        "question": row["Problem"].strip(),
+                        "answer": str(row["Answer"]).strip(),
+                        "id": str(row["ID"]),
+                        "subject": "AIME",
+                    }
+                    for row in all_data
+                ]
+                answer_type = "integer"
+            else:
+                all_data = load_dataset("HuggingFaceH4/MATH-500", split="test")
+                val_data = [
+                    {
+                        "question": row["problem"].strip(),
+                        "answer": str(row["answer"]).strip(),
+                        "id": str(row["unique_id"]),
+                        "subject": str(row["subject"]),
+                        "level": row["level"],
+                    }
+                    for row in all_data
+                ]
+                answer_type = "math"
+            if max_samples and max_samples < len(val_data):
+                random.seed(sample_seed)
+                val_data = random.sample(val_data, max_samples)
+            print("val num", len(val_data))
+        else:
+            all_data = load_dataset("TIGER-Lab/MMLU-Pro")['test']
+            import random
+            data = [[] for _ in range(14)]
+            categories = ['math', 'health', 'physics', 'business', 'biology', 'chemistry', 'computer science', 'economics',
+                        'engineering', 'philosophy', 'other', 'history', 'psychology', 'law']
+            for i in range(len(all_data)):
+                if all_data[i]['category'] in categories:
+                    cate_id = categories.index(all_data[i]['category'])
+                    data[cate_id].append(all_data[i])
+            val_data = []
+            for i, each_data in enumerate(data):
+                random.seed(i)
+                val_data += random.sample(each_data, 20)
+            print("val num", len(val_data))
 
         ## evaluate
         accu_num = 0
@@ -632,52 +695,118 @@ Thought: '''
         all_token_num = []
         all_step_num = []
         total_cost = []
+        run_result = {
+            "config": {
+                "base_model": base_model,
+                "dataset": dataset,
+                "baseline": baseline,
+                "is_selfselect": is_selfselect,
+                "beam_size": beam_size,
+                "sample_size": sample_size,
+                "start_step": start_step,
+                "premise_info_thres": premise_info_thres,
+                "conc_threshold": conc_threshold,
+                "max_generate_tokens": max_generate_tokens,
+                "max_samples": max_samples,
+                "sample_seed": sample_seed,
+            },
+            "records": output_dict,
+        }
         for bs in range(math.ceil(len(val_data)/batch_size)):
+            if max_hours and (time.perf_counter()-start_time)/3600 >= max_hours:
+                print(f"Time budget of {max_hours}h reached; stopping early.")
+                break
             i = bs * batch_size
             questions = []
             options = []
             ref_answers = []
             for j in range(i, min(i+batch_size, len(val_data))):
                 questions.append(val_data[j]['question'].strip())
-                option_list = []
-                for k, _ in enumerate(val_data[j]["options"]):
-                    option_list.append(option_ids[k]+"."+_)
-                options.append(", ".join(option_list))
-                ref_answers.append(val_data[j]['answer'])
-                
-            input_len = len(val_data[bs]['question'].split(". "))
-            output, step_num, cost = generate_beam_search(prompt=prompt, questions=questions, options=options, batch_size=len(questions), beam_size=beam_size, sample_size=sample_size, terminator=terminator, 
-                                        start_step=start_step, thres=premise_info_thres, conc_threshold=conc_threshold)
+                if is_math:
+                    options.append("")
+                    ref_answers.append(val_data[j]['answer'])
+                else:
+                    option_list = []
+                    for k, _ in enumerate(val_data[j]["options"]):
+                        option_list.append(option_ids[k]+"."+_)
+                    options.append(", ".join(option_list))
+                    ref_answers.append(val_data[j]['answer'])
+
+            try:
+                output, step_num, cost = generate_beam_search(prompt=prompt, questions=questions, options=options, batch_size=len(questions), beam_size=beam_size, sample_size=sample_size, terminator=terminator,
+                                            start_step=start_step, thres=premise_info_thres, conc_threshold=conc_threshold)
+            except Exception as e:
+                print("[ERROR] generation failed for batch", bs, repr(e))
+                torch.cuda.empty_cache()
+                for j in range(len(questions)):
+                    output_dict[i+j] = {
+                        "id": val_data[i+j].get("id", i+j),
+                        "subject": val_data[i+j].get("subject", ""),
+                        "question": questions[j],
+                        "reference": ref_answers[j],
+                        "prediction": "",
+                        "raw_output": "",
+                        "correct": False,
+                        "error": repr(e),
+                    }
+                total_num += len(questions)
+                if len(output_file) > 0:
+                    with open(output_file, 'w') as file:
+                        json.dump(run_result, file, indent=2)
+                continue
+
             all_lens += [len(_.split()) for _ in output]
             all_token_num += [len(tokenizer(_)[0]) for _ in output]
             all_step_num.append(step_num)
             total_cost.append(cost)
 
             for k in range(len(output)):
-                pred_answer = output[k]
+                raw_pred = output[k]
                 cur_ref_answer = ref_answers[k]
-                output_dict[i+k] = pred_answer
-
-                if "So the answer is" in pred_answer:
-                    pred_answer = pred_answer.split("So the answer is:")[-1].split("So the answer is")[-1].split("<|eot_id|>")[0].split("<|end_of_text|>")[0].strip()
-                    pred_answer = pred_answer.split(".")[0][:1]
-                    if cur_ref_answer == pred_answer:
-                        accu_num += 1
-                    else:
-                        print(f"Wrong answer: {pred_answer} | ref: {cur_ref_answer}")
+                has_final_answer = "so the answer is" in raw_pred.lower()
+                if is_math:
+                    pred_answer = extract_answer(raw_pred)
+                    correct = math_is_correct(pred_answer, cur_ref_answer, answer_type)
                 else:
-                    print("[ERROR] No answer\n")
+                    pred_answer = raw_pred
+                    if "So the answer is" in pred_answer:
+                        pred_answer = pred_answer.split("So the answer is:")[-1].split("So the answer is")[-1].split("<|eot_id|>")[0].split("<|end_of_text|>")[0].strip()
+                        pred_answer = pred_answer.split(".")[0][:1]
+                    correct = (cur_ref_answer == pred_answer)
+                if correct:
+                    accu_num += 1
+                else:
+                    print(f"Wrong answer: {pred_answer!r} | ref: {cur_ref_answer!r}")
+
+                output_dict[i+k] = {
+                    "id": val_data[i+k].get("id", i+k),
+                    "subject": val_data[i+k].get("subject", ""),
+                    "question": questions[k],
+                    "reference": cur_ref_answer,
+                    "prediction": pred_answer,
+                    "raw_output": raw_pred,
+                    "correct": bool(correct),
+                    "has_final_answer": bool(has_final_answer),
+                    "pred_tokens": len(tokenizer(raw_pred)[0]),
+                    "pred_words": len(raw_pred.split()),
+                    "pred_lines": len([line for line in raw_pred.split("\n") if line.strip()]),
+                    "search_steps": step_num,
+                    "batch_cost": cost,
+                }
 
             print("#"*100)
             torch.cuda.empty_cache()
-            total_num += batch_size
+            total_num += len(output)
             print(f"**Step{i}**", (time.perf_counter()-start_time)/60)
             print(f"Cur Accuracy: {accu_num/total_num}, {cost} tokens")
 
             if len(output_file) > 0:
                 with open(output_file, 'w') as file:
-                    json.dump(output_dict, file, indent=2)
+                    json.dump(run_result, file, indent=2)
                 print("Saved!")
+        if total_num == 0:
+            print("No examples were evaluated.")
+            return
         print(f"Accuracy: {accu_num}/{total_num}  {accu_num/total_num}")
         print("Avg.len", np.mean(all_lens), np.mean(all_token_num), np.mean(total_cost))
         print(f"Average Step Number: {sum(all_step_num)/len(all_step_num)}")
