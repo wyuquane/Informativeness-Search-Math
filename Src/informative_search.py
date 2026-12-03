@@ -305,8 +305,10 @@ def main(
                     step_len[i].append(len(tokens))
                     
         raw_output_seq = [[tokenizer.convert_tokens_to_string(x) for x in tokens] for tokens in no_pad_output_tokens]
-        whole_seq = [tokenizer.batch_decode(batched_seq_ids[i]) for i in range(batch_size)]
-        whole_seq = [[y.split("<|start_header_id|>assistant<|end_header_id|>")[-1].strip() for y in x] for x in whole_seq]
+        # Decode only the newly generated step.  The original code split on
+        # the Llama-3 assistant header, which does not exist in DeepSeek's
+        # chat template.
+        whole_seq = [tokenizer.batch_decode([seq[input_len:] for seq in batched_seq_ids[i]]) for i in range(batch_size)]
         finish = []
         for seq in whole_seq:
             seq_finish = []
@@ -468,8 +470,14 @@ def main(
                 beam_informative_steps_start_ends = []
                 response_start = []
                 for bs in range(seq_ids.size(0)):
-                    output_start = (seq_ids[bs] == 78191).nonzero(as_tuple=True)[0] + 2
+                    # The original code hard-coded the Llama-3 "assistant"
+                    # token.  Distilled checkpoints may use a different chat
+                    # template token, so use the (padded) prompt length.
+                    output_start = torch.tensor([original_input_length], device=seq_ids.device)
                     seq_splits = torch.isin(seq_ids[bs], torch.tensor(terminators, device=seq_ids[bs].device)).nonzero(as_tuple=True)[0].tolist()
+                    if len(seq_splits) < 2:
+                        output_attn = None
+                        break
                     raw_step_split_indice = seq_splits[:-1]
                     last_step = tokenizer.convert_tokens_to_string(tokenizer.convert_ids_to_tokens(seq_ids[bs][seq_splits[-2]+1:seq_splits[-1]+1]))
                     
@@ -509,8 +517,14 @@ def main(
             if n_steps > start_step-1 and not baseline:
                 beam_conc_information_gain = []
                 for bs in range(seq_ids.size(0)):
-                    output_start = (seq_ids[bs] == 78191).nonzero(as_tuple=True)[0] + 2
+                    # The original code hard-coded the Llama-3 "assistant"
+                    # token.  Distilled checkpoints may use a different chat
+                    # template token, so use the (padded) prompt length.
+                    output_start = torch.tensor([original_input_length], device=seq_ids.device)
                     seq_splits = torch.isin(seq_ids[bs], torch.tensor(terminators, device=seq_ids[bs].device)).nonzero(as_tuple=True)[0].tolist()
+                    if len(seq_splits) < 2:
+                        beam_conc_information_gain.append(1)
+                        continue
                     raw_step_split_indice = seq_splits[:-1]
                     last_step = tokenizer.convert_tokens_to_string(tokenizer.convert_ids_to_tokens(seq_ids[bs][seq_splits[-2]+1:seq_splits[-1]+1]))
                     
