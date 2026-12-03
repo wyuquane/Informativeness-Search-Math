@@ -673,7 +673,6 @@ Thought: '''
             print("val num", len(val_data))
         else:
             all_data = load_dataset("TIGER-Lab/MMLU-Pro")['test']
-            import random
             data = [[] for _ in range(14)]
             categories = ['math', 'health', 'physics', 'business', 'biology', 'chemistry', 'computer science', 'economics',
                         'engineering', 'philosophy', 'other', 'history', 'psychology', 'law']
