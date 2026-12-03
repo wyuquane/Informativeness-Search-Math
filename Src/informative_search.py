@@ -139,6 +139,83 @@ def main(
         '''
             Generate one step for beam search
         '''
+        if num_beam == 1:
+            # The released custom beam search only supports num_beams >= 2.
+            # For the paper's R1-Distill configuration (N=3, k=1) we need a
+            # single continuation per beam, so use the standard greedy path
+            # and convert its outputs to the same interface.
+            generation_config = CustomGenerationConfig(
+                temperature=0,
+                pad_token_id=0,
+                return_dict=True,
+                early_stopping=False,
+                terminator_ids=terminators,
+            )
+            with torch.no_grad():
+                generation_output = model.generate(
+                    input_ids=input_ids,
+                    attention_mask=input_attn_mask,
+                    generation_config=generation_config,
+                    return_dict_in_generate=True,
+                    output_scores=True,
+                    max_new_tokens=max_new_tokens,
+                    output_attentions=(not baseline),
+                    output_hidden_states=False,
+                    num_beams=1,
+                    num_return_sequences=1,
+                    past_key_values=input_cache,
+                    use_cache=True,
+                )
+            raw_seq_ids = generation_output.sequences
+            input_len = input_ids.shape[-1]
+            gen_ids = raw_seq_ids[:, input_len:]
+            term_tensor = torch.tensor(terminators, device=raw_seq_ids.device)
+            seq_scores = torch.zeros(raw_seq_ids.shape[0], device=raw_seq_ids.device, dtype=torch.float32)
+            truncated = []
+            for b in range(raw_seq_ids.shape[0]):
+                hits = torch.isin(gen_ids[b], term_tensor).nonzero(as_tuple=True)[0]
+                end = int(hits[0].item()) + 1 if len(hits) > 0 else gen_ids.shape[1]
+                for t in range(min(end, len(generation_output.scores))):
+                    seq_scores[b] += generation_output.scores[t][b, gen_ids[b, t]]
+                truncated.append(raw_seq_ids[b, :input_len + end])
+            max_len = max(x.shape[0] for x in truncated)
+            seq_ids = torch.zeros(len(truncated), max_len, dtype=raw_seq_ids.dtype, device=raw_seq_ids.device)
+            for b, x in enumerate(truncated):
+                seq_ids[b, max_len - x.shape[0]:] = x
+
+            cache = generation_output.past_key_values
+            if hasattr(cache, "key_cache"):
+                best_cache = [
+                    [(cache.key_cache[i][b], cache.value_cache[i][b]) for i in range(len(cache.key_cache))]
+                    for b in range(seq_ids.shape[0])
+                ]
+            else:
+                best_cache = [
+                    [(cache[i][0][b], cache[i][1][b]) for i in range(len(cache))]
+                    for b in range(seq_ids.shape[0])
+                ]
+            if baseline:
+                del generation_output, input_ids, input_attn_mask
+                torch.cuda.empty_cache()
+                return seq_ids, seq_scores, None, best_cache
+
+            output_attn = generation_output.attentions
+            del generation_output, input_ids, input_attn_mask
+            torch.cuda.empty_cache()
+            first_token_score = [output_attn[0][i] for i in range(layer_num)]
+            whole_size = first_token_score[0].shape[0]
+            dtype = first_token_score[0].dtype
+            output_len = len(output_attn) - 1
+            seq_len = output_len + input_len
+            attn_scores = torch.zeros(layer_num, whole_size, head_num, output_len, seq_len, dtype=dtype, device=first_token_score[0].device)
+            for i in range(1, len(output_attn)):
+                for j in range(layer_num):
+                    attn_scores[j, :, :, i-1:i, :i+input_len] = output_attn[i][j]
+            del output_attn, first_token_score
+            torch.cuda.empty_cache()
+            attn_scores = attn_scores.to(seq_scores.device)
+            return seq_ids, seq_scores, attn_scores, best_cache
+
         generation_config = CustomGenerationConfig(
             temperature=0,
             pad_token_id=0,
