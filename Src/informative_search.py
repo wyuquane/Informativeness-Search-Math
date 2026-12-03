@@ -758,6 +758,8 @@ Thought: '''
                                             start_step=start_step, thres=premise_info_thres, conc_threshold=conc_threshold)
             except Exception as e:
                 print("[ERROR] generation failed for batch", bs, repr(e))
+                import traceback
+                traceback.print_exc()
                 torch.cuda.empty_cache()
                 for j in range(len(questions)):
                     output_dict[i+j] = {
@@ -830,7 +832,8 @@ Thought: '''
             return
         print(f"Accuracy: {accu_num}/{total_num}  {accu_num/total_num}")
         print("Avg.len", np.mean(all_lens), np.mean(all_token_num), np.mean(total_cost))
-        print(f"Average Step Number: {sum(all_step_num)/len(all_step_num)}")
+        if all_step_num:
+            print(f"Average Step Number: {sum(all_step_num)/len(all_step_num)}")
 
     ref_whole_process(output_file)
 
