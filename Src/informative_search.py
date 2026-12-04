@@ -662,7 +662,9 @@ def main(
         best_beam_idx = select_best_k(candidate_scores, None, [1 for _ in range(batch_size)], batch_size)
         for i, indices in enumerate(best_beam_idx):
             for idx in indices:
-                final_output.append(tokenizer.decode(candidate_ids[i][idx].tolist()))
+                # Drop the padded prompt; this also works for chat templates
+                # (e.g. DeepSeek) that do not use Llama's assistant header.
+                final_output.append(tokenizer.decode(candidate_ids[i][idx][original_input_length:].tolist()))
         for i, x in enumerate(final_output):
             final_output[i] = x.split("<|start_header_id|>assistant<|end_header_id|>")[-1].split("<|eot_id|>")[0].split("<|end_of_text|>")[0].strip()
         return final_output, n_steps, total_cost
